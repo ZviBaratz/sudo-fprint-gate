@@ -482,9 +482,11 @@ predecessor. That predecessor had the same stanza order and the four conditions 
 the gate's exit codes the other way round, and its stanza's `pam_unix` carried `nullok`.
 
 On 2026-11-30, against 0.1.0 on sudo-rs `0.2.13-0ubuntu1.2`, the journal showed steps 6 and 7,
-and step 8 did not hold (see "sudo-rs specifics"). 0.1.1's gate must be checked live with steps
-4, 6 to 8 and 11 to 13. Step 4 matters most: it is the one that shows the reader is still
-offered to a sudo you type.
+and step 8 did not hold (see "sudo-rs specifics"). Against 0.1.1 the same evening, steps 4, 6
+to 8, 12 and 13 held, each logging the line given below, and every gate line carried
+`_UID=1000`. Step 4 is the one that shows the reader is still offered to a sudo you type.
+Step 11, docked, was not re-run for 0.1.1: the lid check is unchanged, and the state table
+covers it.
 
 1. **Install:** `./sudo-fprint-gate.sh --check` exits 0 at the end of the install.
 2. **Enrolment:** both index fingers enrol (`enroll-completed`). About half the touches came

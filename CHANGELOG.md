@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1] - Unreleased
+## [0.1.1] - 2026-11-30
 
 ### Fixed
 
@@ -72,4 +72,5 @@ password, on Ubuntu 26.04 with sudo-rs and gdm3.
   submodule inside one.
 - **`--remove`.** It restores every edited file byte for byte.
 
+[0.1.1]: https://github.com/ZviBaratz/sudo-fprint-gate/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ZviBaratz/sudo-fprint-gate/releases/tag/v0.1.0
