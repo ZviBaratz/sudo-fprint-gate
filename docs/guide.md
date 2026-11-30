@@ -9,7 +9,7 @@ is not.
 | Lock screen (GDM's own) | touch **or** type, at the same time | type |
 | Login screen at cold boot | GDM's default; password only with `--greeter-password-only` | the same |
 | `sudo` / `sudo -i` in a terminal | type the password, **or** press Enter on the empty prompt, then touch | type the password; Enter just asks again |
-| `sudo` with no terminal (cron, background jobs, an agent's shell tool) | password only | password only |
+| `sudo` a program runs with no terminal, or hands a password (cron, an agent's `setsid` tool, `setsid`, a background job, `sudo -S`, `-A` or `-n`) | password only | password only |
 | GNOME admin dialogs, `pkexec`, `run0`, `su`, TTY login, ssh | password only (untouched) | password only |
 
 ## Set it up
@@ -49,7 +49,18 @@ boot.
   uses up that try, and sudo asks again.
 - **The lock screen takes either one, whichever comes first.**
 - **Each decision is logged** with the reason: `journalctl -t sudo-fprint-gate`. Expect lines
-  such as `offer: lid open, terminal attached`, `skip: lid closed` and `skip: no terminal`.
+  such as `offer: lid open, terminal attached`, `skip: lid closed`, `skip: no terminal`,
+  `skip: not in the terminal's foreground`, `skip: not asked at the terminal (-S, -A or -n)` and
+  `skip: command line not understood`.
+- **Some sudos you type take the password only:**
+  - `sudo -S`, `-A` or `-n`;
+  - a sudo with no controlling terminal, such as `setsid sudo` or `su -c 'sudo …'` (`su -c`
+    starts a new session);
+  - a sudo sent to the background with `&`;
+  - rarely, a command line the gate will not guess at: a word holding a newline, or a
+    `NAME=value` that sudo-rs runs as the command, followed by something like `-S`.
+- **A pipe you type still gets the reader,** as in `cmd | sudo tee f`: its sudo asks at your
+  terminal.
 - **Each switch to the reader logs one `pam_unix` "authentication failure"** in the journal,
   because the empty password really did fail. That is expected.
 
@@ -132,16 +143,19 @@ stack do not belong in a root authentication path:
   warns: "This code may have major security flaws or other unforeseen bugs."
 - **pam-any** runs the methods in parallel threads. It had an authentication bypass open until
   2026-05 ("Always unlocks with no checks"), and its safe rewrite is unmerged.
-- **The newer parallel modules found in 2026** carry no licence, and push keystrokes into the
-  terminal with `TIOCSTI`.
+- **Parallel-fprint**, from 2026, is GPL-3.0 and does not use `TIOCSTI` (0.1.0's guide said the
+  2026 modules had no licence and used it, which is wrong for this one). It is one person's
+  project, created 2026-03-13 with 6 stars on 2026-11-30: too young and too little reviewed for
+  a root authentication path.
 
 The usual answer, which the Arch wiki gives, is to put the **password first** and have an empty
 Enter move on to the fingerprint. That is what sudo does here. It cannot work in GNOME's polkit
-dialog: GNOME Shell 50's `ui/components/polkitAgent.js` enables OK only on a non-empty entry
-(line 156), and `_onEntryActivate` returns on an empty one (line 220). A Shell extension could
-lift that, but `AuthenticationDialog` is not exported (line 26, against `export
-{AuthenticationAgent as Component}` at line 472). It would have to patch a live instance at
-runtime and be re-checked on every GNOME release. So polkit stays password-only.
+dialog. In Ubuntu 26.04's GNOME Shell (`50.1-0ubuntu1.5`), `ui/components/polkitAgent.js`
+enables OK only on a non-empty entry (line 156), and `_onEntryActivate` returns on an empty one
+(line 220). A Shell extension could lift that, but `AuthenticationDialog` is not exported
+(line 26, against `export {AuthenticationAgent as Component}` at line 472). It would have to
+patch a live instance at runtime and be re-checked on every GNOME release. So polkit stays
+password-only.
 
 ### Why sudo is gated
 
@@ -151,7 +165,7 @@ maintainers name GDM and GNOME's polkit dialog as the frontends that do ensure a
 treat sudo as a policy decision for distributions and administrators. Neither fprintd 1.94.5 nor
 Ubuntu's package changes this.
 
-`fingerprint-should-offer` therefore offers the reader only when all four of these hold:
+`fingerprint-should-offer` therefore offers the reader only when all six of these hold:
 
 - **The service is `sudo` or `sudo-i`.**
 - **`PAM_USER` is a local account** (a line of `/etc/passwd`). The stanza's first check is
@@ -161,6 +175,18 @@ Ubuntu's package changes this.
 - **`PAM_TTY` is a real terminal** (`/dev/pts/N` or `/dev/ttyN`). A tty-less sudo cannot read a
   password, and without this gate that failure falls straight through to a fingerprint wait.
   That is the CVE's shape, exactly.
+- **sudo has a controlling terminal and is in its foreground process group.** The gate reads
+  that from `/proc/$PPID/stat`, because pam_exec forks it from sudo itself. On Ubuntu 26.04
+  `PAM_TTY` alone no longer says so ("sudo-rs specifics"): a `setsid` sudo, with no controlling
+  terminal but its output on one, arrives with one. A job your shell sends to the background
+  keeps the terminal, and could fail a password through an askpass program (`sudo -A`). This
+  check stops both.
+- **sudo was not told to take the password from anywhere but the terminal.** sudo-rs 0.2.13
+  takes it from stdin only for `-S` (`--stdin`), from an askpass program only for `-A`
+  (`--askpass`), and asks nobody for `-n` (`--non-interactive`). Otherwise it opens the terminal
+  itself. The gate reads sudo's command line from `/proc/$PPID/cmdline` and skips all three
+  ("The gate's inputs" says how). That stops a password a program hands to sudo, which is how
+  a program fails one by accident. It does not stop a program that sets out to (below).
 - **Every lid reads open.** Docked, the reader cannot be touched, and `pam_fprintd` would only
   wait out its timeout. No lid at all, or one it cannot read, counts as unknown.
 
@@ -168,11 +194,33 @@ Anything the gate cannot determine counts as a skip, because the password always
 
 **The terminal check is a papercut guard, not a boundary.**
 
-- **It stops the accidental case.** An agent's shell tool, cron and background jobs have no
-  terminal, and their sudo never reaches the reader.
-- **It does not stop a process that sets out to get a terminal.** `script`, `expect` or a tmux
-  pane each present a real `/dev/pts/N`. From there, an empty password sent down that pty
-  reaches the reader, with the prompt shown where you cannot see it.
+- **It stops the accidental case.** None of these sudos reaches the reader:
+  - cron, and an agent's shell tool that starts each command in a session of its own, as
+    Claude Code's does, since neither has a terminal;
+  - a `setsid` sudo, which has none either;
+  - a job your interactive shell sends to the background, which is not in the foreground;
+  - a password a program hands to sudo, piped into `sudo -S` or from `sudo -A`, which is not
+    asked at the terminal, even in your foreground. That stops an agent whose tool keeps your
+    terminal and hands sudo a password, too.
+- **It does not stop a process that sets out to reach the reader.**
+  - `script`, `expect` or a tmux pane each present a real `/dev/pts/N`, with the process in its
+    foreground. From there, an empty password sent down that pty reaches the reader, with the
+    prompt shown where you cannot see it. An agent whose shell tool runs commands in a pty of
+    its own is such a process.
+  - A multiplexer or terminal that takes commands types into a pane for any process of yours:
+    tmux `send-keys` or `wezterm cli send-text`, for example, and kitty's `@ send-text` once
+    its remote control is on.
+  - A program in your terminal's foreground needs no pty of its own. A background job can get
+    there too, by joining the foreground process group (`setpgid` into it, or `tcsetpgrp` with
+    `SIGTTOU` ignored). From there it can set the terminal's end-of-file character, say to `R`,
+    and write `ESC [ 6 n`, which asks the terminal where its cursor is. The terminal answers
+    `ESC [ row ; col R` as input. That ends sudo-rs's password read as a wrong, non-empty
+    password with no key pressed, and the reader is offered, its prompt shown in your terminal.
+    The gate cannot see it coming. sudo-rs keeps the end-of-file character it found when the
+    read began, and the program can put the terminal back before the gate runs.
+- **A prompt nobody answers** fails by itself after five minutes (sudo-rs's `passwd_timeout`),
+  and the reader is offered once. A touch then cannot authenticate that sudo ("sudo-rs
+  specifics"), but it is spent, so a touch meant for the lock screen could be lost to it.
 - **Nothing here can tell those terminals apart.** logind registers no session for a terminal
   emulator's pty or a `script` one, so to logind they look the same.
 - **What bounds the risk:** such a process runs as you, so it could already take your sudo by
@@ -218,6 +266,8 @@ password or finger, and the installed gate still deciding. The results:
 | lid closed, finger *would* match, `common-auth` refuses | refused: the finger was never asked |
 | lid closed, a later `common-auth` module accepts | success: the skip's jump poisons nothing |
 | no terminal, finger *would* match | refused (`skip: no terminal`) |
+| a background job, finger *would* match | refused (`skip: not in the terminal's foreground`) |
+| `sudo -S` in the foreground, finger *would* match | refused (`skip: not asked at the terminal (-S, -A or -n)`) |
 | stanza missing while sudo includes it | `pam_start` fails with `PAM_ABORT` (26) before any prompt |
 | gate missing, not executable, killed, or exiting 2; finger *would* match | refused: the finger was never asked |
 | **real** `pam_unix` in both places, finger wrong | refused after **one** prompt |
@@ -308,6 +358,12 @@ with an empty password can authenticate there. The stanza's early check does not
 over: an empty password never passes it. So it accepts no password that `common-auth`'s own
 check would refuse, and an account with an empty password is left to `common-auth`.
 
+**A later sudo-rs changes that last point.** sudo-rs 0.2.15 stops passing
+`PAM_DISALLOW_NULL_AUTHTOK` (#1657). Ubuntu 26.04 ships 0.2.13 and 26.10 ships 0.2.14, so neither
+is affected. With 0.2.15, an account with an empty password could be offered the reader before
+`common-auth`'s `nullok` accepts that empty password. Revisit this when the supported platform
+moves.
+
 `quiet_log` is on the pam_exec line because every skip is a non-zero exit, which pam_exec would
 otherwise log as a failed command. The gate logs its own reason.
 
@@ -321,9 +377,15 @@ holds. Once you are logged in the keyring stays unlocked, so the lock screen los
 `--greeter-password-only` is opt-in because it changes the login screen, which a sudo tool would
 not be expected to touch.
 
-**One key can split the two.** GNOME Shell's `ShellUserVerifier` (`gdm/util.js`, lines 185 and
-858) reads `org.gnome.login-screen enable-fingerprint-authentication` through a plain
-`Gio.Settings`:
+**From GNOME 51 on, GDM does this itself.** GDM 51.0's NEWS: the fingerprint now works "only
+… during re-authentication", "for security reasons, and because various parts of the system
+(like the keyring) are broken when logging in via fingerprint". So `--greeter-password-only`
+matters on Ubuntu 26.04, with GNOME 50, only.
+
+**On GNOME 50, one key can split the two.** GNOME Shell's `ShellUserVerifier` reads
+`org.gnome.login-screen enable-fingerprint-authentication` through a plain `Gio.Settings`
+(`gdm/util.js`, lines 185 and 858 in Ubuntu's `50.1-0ubuntu1.5`; GNOME Shell 51 split that
+file, and reads the key the same way):
 
 - **The greeter** runs as the gdm user and reads GDM's compiled defaults.
 - **The unlock dialog** runs in your session and reads your own dconf, where the key stays at
@@ -344,12 +406,53 @@ leaves the greeter as the last command asked.
 and warns that "the user can have control over the environment". Through the real libpam
 (2026-11-13), a caller's own `PAM_TTY=/dev/pts/77` and `FOO=bar` did **not** reach the child. It
 saw only `PAM_USER`, `PAM_TYPE`, `PAM_SERVICE` and the `PWD` that dash sets. The gate still sets
-`PATH` and `IFS` itself, and its test seams (`--lid-dir`, `--passwd-file`, `--log-file`) are
-arguments, which in PAM a root-owned file fixes.
+`PATH` and `IFS` itself, and its test seams (`--lid-dir`, `--passwd-file`, `--log-file`,
+`--sudo-process-dir`) are arguments, which in PAM a root-owned file fixes.
+
+**It also reads sudo's own process.** pam_exec forks the gate from the process that called
+`pam_authenticate`, which is sudo, so `/proc/$PPID` is sudo's. The gate reads its `stat`, which
+gives sudo's process group, its controlling terminal and that terminal's foreground group. The
+process name in `stat` is the name of whatever path ran the process, a symlink of the caller's
+choosing included, so it may contain `) ` and even a newline. The gate therefore reads the
+whole file and takes the fields after the last `) `.
+
+**And sudo's command line,** `/proc/$PPID/cmdline`, for `-S`, `-A` and `-n`. It walks the words
+as sudo-rs 0.2.13's parser does (`src/sudo/cli/mod.rs`):
+
+- options run up to `--`, or to the first word that is neither an option nor `NAME=value`;
+- short options combine, as in `-kS`;
+- `-D`, `-g`, `-h`, `-p`, `-R`, `-U` and `-u`, and their long forms, take a value, so `-p -S` is
+  a prompt that reads `-S`.
+
+Where it could misread sudo, it errs towards a skip. It reads on past every `NAME=value`, even
+one sudo-rs takes for the command, and a word holding a newline makes the whole line a skip
+(`command line not understood`). So against 0.2.13's grammar a misreading can only cost a sudo
+you typed the reader. Revisit the grammar when the supported sudo-rs moves.
+
+**The gate runs as you, not as root.** sudo-rs calls PAM with its real uid still yours and only
+its effective uid root. pam_exec, without its `seteuid` option, keeps both, and Ubuntu's dash,
+started with the two different, drops its effective uid to the real one (`man dash`, `-p`). The
+journal shows it: the gate's lines carry `_UID=1000` and no capabilities
+(`journalctl -t sudo-fprint-gate -o verbose`). So the gate can read sudo's `stat` and command
+line, which anyone may, but not its `fd/0`, which would say what sudo's stdin is: only root may
+read the file descriptors of a setuid process. It does not need to, since the command line says
+whether sudo reads stdin at all. Running as you also means the gate, and the `cat`, `tr` and
+`logger` it runs, are ordinary processes of yours, so it opens no route that a process of yours
+lacks already.
 
 ### sudo-rs specifics
 
 - **sudo-rs #1307:** `sudo -n` used to print the fingerprint prompt. Fixed in 0.2.9.
+- **`sudo -n` stops before PAM** when a password is needed: 0.2.13 returns "interaction
+  required" first (`src/sudo/pipeline.rs`). sudoers' `noninteractive_auth` would let it run PAM
+  with nobody to answer, so the gate skips `-n` either way.
+- **A failed password read cannot become root through the reader.** sudo-rs 0.2.13 returns the
+  conversation's own error before it looks at PAM's result (`src/pam/mod.rs`). So when the read
+  fails, the finger cannot authenticate that sudo, though the reader may be offered and a touch
+  spent. Reads fail with no terminal, on a timeout, or at the end of stdin. Only a read that
+  returns a password, empty or wrong, can lead to root by finger. Your own Enter at the
+  terminal is the intended one; the others are `-S`, `-A`, a caller's own pty, and the
+  end-of-file trick in "Why sudo is gated".
 - **sudo-rs #1308, fixed by PR #1322:** Ctrl+C at the fingerprint prompt now falls back to the
   password, as classic sudo's does, by masking SIGINT around PAM.
 - **Not documented anywhere, so measured:** sudo-rs 0.2.13 passes an *empty* password through
@@ -357,19 +460,31 @@ arguments, which in PAM a root-owned file fixes.
 - **sudo-rs prints nothing between the two password checks.** A typo therefore looks like a
   password that was accepted and then asked for a finger. `pam_unix`'s "authentication
   failure" line in the journal is how to tell.
-- **No terminal, no PAM at all for the password:** with no tty, sudo-rs says "A terminal is
-  required to authenticate" and exits at once.
+- **No terminal does not mean no PAM.** With no terminal to read a password from, sudo-rs's
+  conversation fails ("A terminal is required to authenticate"), `pam_unix` fails, and the
+  stanza moves on to the gate. The journal shows `pam_unix(sudo:auth): conversation failed`
+  followed by the gate's line (2026-11-30). So only the gate keeps such a sudo from the reader.
 - **`PAM_TTY`:** upstream sudo-rs 0.2.13 sets it from stdin's terminal. Ubuntu's
-  0.2.13-0ubuntu1.1 backports a fix to how it is computed (LP: #2153817). What a terminal with
-  stdin redirected reports under that build has not been measured.
+  `0.2.13-0ubuntu1.2` (source package `rust-sudo-rs`; LP: #2153817, released 2026-09-01;
+  `0ubuntu1.1` never left -proposed) backports upstream's fix for #1593, released in 0.2.14, so
+  26.10 behaves the same. With a controlling terminal, sudo-rs names that terminal, looking for
+  its device among `/dev/console`, stdin, stdout, stderr, `/dev/pts/*` and `/dev/*`. With none,
+  it takes whichever of stdin, stdout or stderr is a terminal. Measured on 2026-11-30 at a
+  terminal, docked, against 0.1.0:
+  `printf '\n' | sudo -S -k true` and `PAM_TTY=/dev/pts/9 setsid -w sudo -k true </dev/null`
+  both reached the gate with `tty=/dev/pts/4`, and only the closed lid skipped them. 0.1.1
+  skips both: the first by its command line (`-S`), the second by the foreground check.
 
 ### Live verification
 
-The live steps below were run on 2026-11-13 on the tested-on machine (README), against this
-tool's predecessor. That predecessor had the same stanza order and the same four conditions,
-but the gate's exit codes the other way round, and its stanza's `pam_unix` carried `nullok`.
-Steps 6 to 8 and 11 must be re-run against 0.1.0, whose gate fails closed and logs under the
-`sudo-fprint-gate` tag.
+Steps 1 to 11 were run on 2026-11-13 on the tested-on machine (README), against this tool's
+predecessor. That predecessor had the same stanza order and the four conditions 0.1.0 has, but
+the gate's exit codes the other way round, and its stanza's `pam_unix` carried `nullok`.
+
+On 2026-11-30, against 0.1.0 on sudo-rs `0.2.13-0ubuntu1.2`, the journal showed steps 6 and 7,
+and step 8 did not hold (see "sudo-rs specifics"). 0.1.1's gate must be checked live with steps
+4, 6 to 8 and 11 to 13. Step 4 matters most: it is the one that shows the reader is still
+offered to a sudo you type.
 
 1. **Install:** `./sudo-fprint-gate.sh --check` exits 0 at the end of the install.
 2. **Enrolment:** both index fingers enrol (`enroll-completed`). About half the touches came
@@ -383,12 +498,17 @@ Steps 6 to 8 and 11 must be re-run against 0.1.0, whose gate fails closed and lo
 5. **A typo, then Ctrl+C:** typing `x` and Enter brings up the finger prompt, and Ctrl+C brings
    back a password prompt that the real password then passes. That prompt is sudo-rs's next
    try.
-6. **No terminal:** from a process with no controlling terminal, `sudo true` fails at once with
+6. **No terminal:** from a process with no controlling terminal and no terminal on stdin,
+   stdout or stderr, such as an agent's `setsid` shell tool, `sudo true` fails at once with
    "A terminal is required to authenticate". The journal says
-   `skip: no terminal (service=sudo … tty=none …)`.
+   `skip: no terminal (service=sudo … tty=none …)`. With a terminal on one of the three,
+   `PAM_TTY` is set, and the gate logs step 8's reason instead.
 7. **`PAM_TTY` is sudo-rs's own:** every terminal run logs `tty=/dev/pts/N`.
-8. **A forged `PAM_TTY=/dev/pts/9` with no terminal** fails the same way, and still logs
-   `tty=none`.
+8. **No controlling terminal, its output still on one:** `PAM_TTY=/dev/pts/9 setsid -w sudo -k
+   true </dev/null` fails with "A terminal is required to authenticate". The caller's `PAM_TTY`
+   never reaches the gate. On 2026-11-13 the gate logged `tty=none`. On `0ubuntu1.2` it logs
+   `tty=/dev/pts/N`, so 0.1.0 passed its terminal check (2026-11-30). 0.1.1 logs
+   `skip: not in the terminal's foreground`.
 9. **polkit is untouched:** `pkexec true` shows GNOME's dialog with the password field ready at
    once, and no fingerprint text.
 10. **The lock screen** (Super+L) unlocks with a touch. It needed nothing beyond enrolment.
@@ -396,6 +516,16 @@ Steps 6 to 8 and 11 must be re-run against 0.1.0, whose gate fails closed and lo
     asks for the password again, and the journal logs `skip: lid closed`. With
     `--greeter-password-only`, the next cold boot's login screen is password-only and the
     keyring unlocked.
+12. **A background job:** with an askpass program that prints an empty line,
+    `printf '#!/bin/sh\necho\n' >~/empty-askpass && chmod 700 ~/empty-askpass`, run
+    `sudo -k; SUDO_ASKPASS=~/empty-askpass sudo -A true &` with the lid open. Each of sudo's
+    three tries fails, and the gate logs `skip: not in the terminal's foreground` once per try:
+    the foreground check comes before the command line. Then `rm ~/empty-askpass`.
+13. **A password piped in:** `printf '\n' | sudo -S -k true` takes the empty password as a
+    failed try, and the gate logs `skip: not asked at the terminal (-S, -A or -n)` twice, lid
+    open or closed. The second try finds stdin at its end, and sudo stops. Against 0.1.0 it
+    logged `skip: lid closed` while docked (2026-11-30), so with the lid open it would have
+    offered the reader.
 
 ### Designs not taken
 
@@ -419,11 +549,25 @@ Steps 6 to 8 and 11 must be re-run against 0.1.0, whose gate fails closed and lo
 
 ### Tests
 
-State table: `scripts/test-sudo-fprint-gate.sh` (198 checks, hermetic, CI job `state-tables`).
+State table: `scripts/test-sudo-fprint-gate.sh` (243 checks, hermetic, CI job `state-tables`).
 It covers the following:
 
 - **The gate**, run as pam_exec runs it: `env -i` plus the PAM items, with no PATH. Local
-  accounts come from a passwd fixture.
+  accounts come from a passwd fixture. sudo's own process is a fixture directory laid out like
+  `/proc/<pid>`, holding its `stat` and `cmdline`, covering:
+  - a background process group, no controlling terminal, and a terminal device of 0;
+  - process names that try to spoof `stat`'s fields, one of them across a newline;
+  - `-S`, `-A` and `-n` alone, combined with other short options, in long form, and after
+    value options, `NAME=value`, a lone `-` and an option the gate does not name;
+  - words that only look like them: a prompt that reads `-S`, and a `-S` after `--` or among
+    the command's own arguments;
+  - command lines it cannot read or place.
+
+  Two rows run the gate with no seam, so it reads its real parent:
+  - Under a driver in a real pty's foreground, from `script`, the gate runs in a session of
+    its own, as pam_exec runs it, and is offered. A gate that read its own process there,
+    instead of its parent's, would be skipped.
+  - Under `setsid`, the driver has no terminal, and the gate skips.
 - **The stanza**, exactly as shipped.
 - **The installer**, under a prefix. A `sudo` stub runs `install`, `mv` and `rm` for real but
   confined to the prefix, and models `systemctl reload gdm.service` as gdm's `generate-config`.

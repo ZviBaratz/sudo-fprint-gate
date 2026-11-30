@@ -44,7 +44,8 @@
 #
 # "Could not run" is exit 2, never a pass. The suite asserts its own row total.
 #
-# Requires: bash, sh, git, cmp, stat, env, touch, sha256sum, python3 and a
+# Requires: bash, sh, git, cmp, stat, env, touch, sha256sum, python3, script and
+# setsid (util-linux), and a
 # libpam with pam_start_confdir (Linux-PAM >= 1.4). No sudo, no root, no network.
 #
 # Usage: scripts/test-sudo-fprint-gate.sh
@@ -422,21 +423,66 @@ PASSWD_FIXTURE="$T/passwd"
 printf '%s\n' 'root:x:0:0:root:/root:/bin/sh' 'someone:x:1000:1000::/home/someone:/bin/sh' \
   'fingerprint-test-nobody:x:1001:1001::/nonexistent:/bin/sh' >"$PASSWD_FIXTURE" || fatal "passwd fixture"
 
+# mkprocess <dir> <stat text|NONE> [sudo's argv words…] — sudo's process as
+# /proc/<pid> shows it to anyone: its stat, and its cmdline, each word ended by
+# a NUL. With no words the command line is `sudo true`; the one word NONE leaves
+# the file out, and EMPTY leaves it empty. Its fd/0 would say what sudo's stdin
+# is, but only root may read that, and the gate runs as the user: pam_exec keeps
+# sudo's real uid, and dash drops the effective one to match.
+mkprocess() {
+  local process_dir="$1" stat_text="$2"; shift 2
+  (( $# > 0 )) || set -- sudo true
+  { rm -rf "$process_dir" && mkdir -p "$process_dir"; } || fatal "mkprocess $process_dir"
+  if [[ "$stat_text" != NONE ]]; then
+    printf '%s\n' "$stat_text" >"$process_dir/stat" || fatal "mkprocess $process_dir"
+  fi
+  case "$*" in
+    NONE) ;;
+    EMPTY) : >"$process_dir/cmdline" || fatal "mkprocess $process_dir" ;;
+    *) printf '%s\0' "$@" >"$process_dir/cmdline" || fatal "mkprocess $process_dir" ;;
+  esac
+}
+# stat: pid (comm) state ppid pgrp session tty_nr tpgid flags … tty_nr 34819 is
+# 136:3, /dev/pts/3. In the foreground, the process group (pgrp) is the
+# terminal's foreground group (tpgid); with no controlling terminal tty_nr is 0
+# and tpgid -1.
+STAT_FOREGROUND='4242 (sudo) S 4200 4242 4100 34819 4242 4194560 120 0 0 0 0 0 0 0 20 0 1 0 900 1 1'
+STAT_BACKGROUND='4242 (sudo) S 4200 4242 4100 34819 4300 4194560 120 0 0 0 0 0 0 0 20 0 1 0 900 1 1'
+STAT_NO_TERMINAL='4242 (sudo) S 1 4242 4242 0 -1 4194560 120 0 0 0 0 0 0 0 20 0 1 0 900 1 1'
+SUDO_PROCESS="$T/sudo-process"
+# The libpam rows' sudo: typed at /dev/pts/3, in its foreground; a job sent to
+# the background; or told to read the password from stdin.
+SUDO_PROCESS_FOREGROUND="$T/sudo-process-foreground"; mkprocess "$SUDO_PROCESS_FOREGROUND" "$STAT_FOREGROUND"
+SUDO_PROCESS_BACKGROUND="$T/sudo-process-background"; mkprocess "$SUDO_PROCESS_BACKGROUND" "$STAT_BACKGROUND"
+SUDO_PROCESS_PIPED="$T/sudo-process-piped"; mkprocess "$SUDO_PROCESS_PIPED" "$STAT_FOREGROUND" sudo -S -k true
+
 # run_gate <service|UNSET> <tty|UNSET> <lid-dir> [extra args] — pam_exec's view of
 # it: no environment but the PAM items. Prints the exit status (0 offer, 1 skip).
 # The user is GATE_USER (UNSET for none), "someone" by default, a local account.
+# sudo's own process is a fixture: SUDO_STAT, by default in its terminal's
+# foreground, NONE for no stat at all, and SUDO_COMMAND_LINE, an array of argv
+# words, `sudo true` by default (mkprocess says what NONE and EMPTY do).
+SUDO_COMMAND_LINE=(sudo true)
 run_gate() {
   local service="$1" tty="$2" lid="$3" user="${GATE_USER:-someone}"; shift 3
   local items=(PAM_TYPE=auth)
   [[ "$user" != UNSET ]] && items+=("PAM_USER=$user")
   [[ "$service" != UNSET ]] && items+=("PAM_SERVICE=$service")
   [[ "$tty" != UNSET ]] && items+=("PAM_TTY=$tty")
+  mkprocess "$SUDO_PROCESS" "${SUDO_STAT:-$STAT_FOREGROUND}" "${SUDO_COMMAND_LINE[@]}"
   : >"$GATE_LOG"
   env -i "${items[@]}" "$GATE_SRC" --lid-dir "$lid" --passwd-file "$PASSWD_FIXTURE" \
-    --log-file "$GATE_LOG" "$@" >/dev/null 2>&1
+    --log-file "$GATE_LOG" --sudo-process-dir "$SUDO_PROCESS" "$@" >/dev/null 2>&1
   echo $?
 }
 gate_said() { grep -c -F -- "$1" "$GATE_LOG"; }
+# gate_on_command_line <lid-dir> <sudo's argv words…> — run_gate for sudo at
+# /dev/pts/3, in its foreground, with that command line.
+gate_on_command_line() {
+  local lid="$1"; shift
+  local SUDO_COMMAND_LINE=("$@")
+  run_gate sudo /dev/pts/3 "$lid"
+}
 
 # ---------------------------------------------------------------------------
 printf '\nthe stubs (a stub that cannot fail is decoration; a stub is a claim about the real tool)\n'
@@ -465,7 +511,7 @@ check "sudo, a terminal, the lid open: offered, and logged" \
   "$(run_gate sudo /dev/pts/3 "$LID_OPEN"):$(gate_said 'offer:')" "$GATE_OFFERS:1"
 check "sudo -i: offered the same way" "$(run_gate sudo-i /dev/pts/3 "$LID_OPEN")" "$GATE_OFFERS"
 check "a virtual console (/dev/tty3) is a terminal: offered" "$(run_gate sudo /dev/tty3 "$LID_OPEN")" "$GATE_OFFERS"
-check "sudo with no PAM_TTY at all (an agent, a background job): skipped, and logged" \
+check "sudo with no PAM_TTY at all (cron, an agent's tool in a session of its own): skipped, and logged" \
   "$(run_gate sudo UNSET "$LID_OPEN"):$(gate_said 'skip: no terminal')" "$GATE_SKIPS:1"
 check "sudo with an empty PAM_TTY: skipped" "$(run_gate sudo '' "$LID_OPEN")" "$GATE_SKIPS"
 check "sudo with an X display for a tty (:0): skipped" "$(run_gate sudo ':0' "$LID_OPEN")" "$GATE_SKIPS"
@@ -488,6 +534,104 @@ check "the local account on the passwd file's last line: offered" \
   "$(GATE_USER=fingerprint-test-nobody run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_OFFERS"
 check "a passwd file that does not exist: skipped" \
   "$(run_gate sudo /dev/pts/3 "$LID_OPEN" --passwd-file "$T/no/such/passwd")" "$GATE_SKIPS"
+
+printf "\nthe gate: sudo's own process (PAM_TTY names a terminal even when nobody typed)\n"
+check "no controlling terminal (tty_nr 0, tpgid -1), as a setsid sudo, measured 2026-11-30: skipped, and logged" \
+  "$(SUDO_STAT="$STAT_NO_TERMINAL" run_gate sudo /dev/pts/3 "$LID_OPEN"):$(gate_said "skip: not in the terminal's foreground")" "$GATE_SKIPS:1"
+check "a job sent to the background (its group is not the terminal's foreground group): skipped" \
+  "$(SUDO_STAT="$STAT_BACKGROUND" run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "tty_nr 0 though the process group matches tpgid: skipped" \
+  "$(SUDO_STAT='4242 (sudo) S 1 4242 4242 0 4242 4194560 120' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "a process group that is not a number, though it matches tpgid: skipped" \
+  "$(SUDO_STAT='4242 (sudo) S 4200 x 4100 34819 x 4194560 120' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "a process name with spaces and parentheses still parses: offered" \
+  "$(SUDO_STAT='4242 (a) b (c) S 4200 4242 4100 34819 4242 4194560 120' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_OFFERS"
+check "a process name that spells foreground fields, the real ones after it background: skipped" \
+  "$(SUDO_STAT='4242 (x) S 1 9 9 1 9) S 4200 4242 4100 34819 4300 4194560 120' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "a process name with a newline that spells foreground fields, the real ones with no terminal: skipped" \
+  "$(SUDO_STAT=$'4242 (x) S 1 1 1 1 1\n) S 1 4242 4242 0 -1 4194560 120' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "no stat to read: skipped" "$(SUDO_STAT=NONE run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "a stat that stops before tpgid: skipped" \
+  "$(SUDO_STAT='4242 (sudo) S 4200 4242 4100 34819' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "a stat with no process name in it: skipped" \
+  "$(SUDO_STAT='4242 sudo S 4200 4242 4100 34819 4242' run_gate sudo /dev/pts/3 "$LID_OPEN")" "$GATE_SKIPS"
+check "a process directory that does not exist: skipped" \
+  "$(run_gate sudo /dev/pts/3 "$LID_OPEN" --sudo-process-dir "$T/no/such/process")" "$GATE_SKIPS"
+check "sudo's process is read before the lid: a background sudo while docked logs the foreground, not the lid" \
+  "$(SUDO_STAT="$STAT_BACKGROUND" run_gate sudo /dev/pts/3 "$LID_CLOSED"):$(gate_said "skip: not in the terminal's foreground"):$(gate_said 'lid closed')" "$GATE_SKIPS:1:0"
+# With no seam the gate reads its real parent. A driver script is that parent.
+# pam_exec runs the gate in a session of its own (setsid), so a gate that read
+# its own process, not its parent's, would find no terminal: the first row runs
+# it that way, under a driver in the foreground of a real pty from script(1).
+# The second puts the driver itself in a session with no terminal.
+if ! command -v script >/dev/null || ! command -v setsid >/dev/null; then
+  fatal "script(1) and setsid(1), from util-linux, are needed"
+fi
+DRIVER_RC="$T/drive-gate.rc"
+# write_gate_driver <path> [launcher words…] — a sh script that runs the gate,
+# behind the launcher if given, and writes its exit status to DRIVER_RC.
+write_gate_driver() {
+  local driver_path="$1"; shift
+  { printf '#!/bin/sh\n%s env -i PAM_SERVICE=sudo PAM_USER=someone PAM_TTY=/dev/pts/3 '\''%s'\'' --lid-dir '\''%s'\'' --passwd-file '\''%s'\'' --log-file '\''%s'\'' >/dev/null 2>&1\necho $? >'\''%s'\''\n' \
+      "$*" "$GATE_SRC" "$LID_OPEN" "$PASSWD_FIXTURE" "$GATE_LOG" "$DRIVER_RC" >"$driver_path" \
+    && chmod 755 "$driver_path"; } || fatal "gate driver $driver_path"
+}
+DRIVER="$T/drive-gate"; write_gate_driver "$DRIVER"
+DRIVER_PAM_EXEC_SHAPE="$T/drive-gate-setsid"; write_gate_driver "$DRIVER_PAM_EXEC_SHAPE" setsid -w
+: >"$GATE_LOG"; rm -f "$DRIVER_RC"
+SHELL=/bin/sh script -qec "$DRIVER_PAM_EXEC_SHAPE" /dev/null </dev/null >/dev/null 2>&1
+check "with no seam, in a session of its own as pam_exec runs it, its parent in a real pty's foreground (script): offered, and logged" \
+  "$(cat "$DRIVER_RC" 2>/dev/null):$(gate_said 'offer:')" "$GATE_OFFERS:1"
+: >"$GATE_LOG"; rm -f "$DRIVER_RC"
+setsid -w "$DRIVER" </dev/null >/dev/null 2>&1
+check "with no seam, its parent in a session with no terminal (setsid): skipped, and logged" \
+  "$(cat "$DRIVER_RC" 2>/dev/null):$(gate_said "skip: not in the terminal's foreground")" "$GATE_SKIPS:1"
+
+printf "\nthe gate: sudo's command line (sudo-rs reads a password off the terminal only for -S or -A)\n"
+check "sudo -S -k true (printf '\\n' | sudo -S -k true, measured 2026-11-30): skipped, and logged" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -S -k true):$(gate_said 'skip: not asked at the terminal (-S, -A or -n)')" "$GATE_SKIPS:1"
+check "sudo -A (an askpass program): skipped" "$(gate_on_command_line "$LID_OPEN" sudo -A true)" "$GATE_SKIPS"
+check "sudo -n (nobody to ask; sudoers' noninteractive_auth would still run PAM): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -n true)" "$GATE_SKIPS"
+check "sudo --stdin: skipped" "$(gate_on_command_line "$LID_OPEN" sudo --stdin true)" "$GATE_SKIPS"
+check "sudo --askpass: skipped" "$(gate_on_command_line "$LID_OPEN" sudo --askpass true)" "$GATE_SKIPS"
+check "sudo --non-interactive: skipped" "$(gate_on_command_line "$LID_OPEN" sudo --non-interactive true)" "$GATE_SKIPS"
+check "-S among combined short options (-kS): skipped" "$(gate_on_command_line "$LID_OPEN" sudo -kS true)" "$GATE_SKIPS"
+check "-S after a value option written apart (-u root -S): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -u root -S true)" "$GATE_SKIPS"
+check "-A after a value option written together (-uroot -A): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -uroot -A true)" "$GATE_SKIPS"
+check "-S after a long value option (--user root -S): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo --user root -S true)" "$GATE_SKIPS"
+check "-S after VAR=value (sudo-rs reads options on after it): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo FOO=bar -S true)" "$GATE_SKIPS"
+check "-S after an option the gate does not name (--preserve-env=PATH -S): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo --preserve-env=PATH -S true)" "$GATE_SKIPS"
+check "-S after a lone - (sudo-rs drops it and reads on): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo - -S true)" "$GATE_SKIPS"
+check "-A among combined short options (-kA): skipped" "$(gate_on_command_line "$LID_OPEN" sudo -kA true)" "$GATE_SKIPS"
+check "-n among combined short options (-En): skipped" "$(gate_on_command_line "$LID_OPEN" sudo -En true)" "$GATE_SKIPS"
+check "-S after a word with = whose name sudo-rs takes for the command: skipped (reading on costs only the reader)" \
+  "$(gate_on_command_line "$LID_OPEN" sudo FOO-BAR=1 -S true)" "$GATE_SKIPS"
+check "-S as the value of -p (a prompt that reads -S): offered" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -p -S true)" "$GATE_OFFERS"
+check "-S as the value of --prompt, written apart: offered" \
+  "$(gate_on_command_line "$LID_OPEN" sudo --prompt -S true)" "$GATE_OFFERS"
+check "S as the value of -u (-uS, a user named S): offered" "$(gate_on_command_line "$LID_OPEN" sudo -uS true)" "$GATE_OFFERS"
+check "-S inside --prompt=…: offered" "$(gate_on_command_line "$LID_OPEN" sudo --prompt=-S true)" "$GATE_OFFERS"
+check "-S after --, so the command's name: offered" "$(gate_on_command_line "$LID_OPEN" sudo -- -S)" "$GATE_OFFERS"
+check "-S among the command's own arguments (sudo dpkg -S foo): offered" \
+  "$(gate_on_command_line "$LID_OPEN" sudo dpkg -S foo)" "$GATE_OFFERS"
+check "options a person types (-k -E -u alice -i): offered" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -k -E -u alice -i)" "$GATE_OFFERS"
+check "a word holding a newline (sudo -p \$'x\\n--' -S true): skipped, and logged" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -p $'x\n--' -S true):$(gate_said 'skip: command line not understood')" "$GATE_SKIPS:1"
+check "a word holding the byte the gate marks newlines with (\\001): skipped" \
+  "$(gate_on_command_line "$LID_OPEN" sudo -p $'\001' true)" "$GATE_SKIPS"
+check "no command line to read: skipped" "$(gate_on_command_line "$LID_OPEN" NONE)" "$GATE_SKIPS"
+check "an empty command line (a process on its way out): skipped" "$(gate_on_command_line "$LID_OPEN" EMPTY)" "$GATE_SKIPS"
+check "the command line is read before the lid: sudo -S while docked logs -S, not the lid" \
+  "$(gate_on_command_line "$LID_CLOSED" sudo -S -k true):$(gate_said 'skip: not asked at the terminal (-S, -A or -n)'):$(gate_said 'lid closed')" "$GATE_SKIPS:1:0"
 
 printf '\nthe gate: reading the lid (anything it cannot read is a skip; the password always works)\n'
 L="$T/lid-none"; mkdir -p "$L" || fatal "lid fixture"
@@ -512,6 +656,10 @@ check "an unknown argument: skipped, and logged" \
 : >"$GATE_LOG"
 rc="$(env -i PAM_SERVICE=sudo PAM_USER=someone PAM_TTY=/dev/pts/3 "$GATE_SRC" --log-file "$GATE_LOG" --lid-dir >/dev/null 2>&1; echo $?)"
 check "--lid-dir with no value: skipped, and logged" "$rc:$(gate_said "skip: bad argument '--lid-dir'")" "$GATE_SKIPS:1"
+: >"$GATE_LOG"
+rc="$(env -i PAM_SERVICE=sudo PAM_USER=someone PAM_TTY=/dev/pts/3 "$GATE_SRC" --log-file "$GATE_LOG" --sudo-process-dir >/dev/null 2>&1; echo $?)"
+check "--sudo-process-dir with no value: skipped, and logged" \
+  "$rc:$(gate_said "skip: bad argument '--sudo-process-dir'")" "$GATE_SKIPS:1"
 run_gate sudo /dev/pts/3 "$LID_OPEN" >/dev/null
 check "one decision is one log line" "$(wc -l <"$GATE_LOG" | tr -d ' ')" 1
 check "the gate is executable in the checkout (pam_exec execs it directly)" \
@@ -1006,16 +1154,18 @@ check "from a submodule of the superproject's primary checkout (the pinned use):
 printf '\nthe installed stack, through the real libpam (permit/deny stand in for right/wrong)\n'
 P="$(installed_prefix)"
 CONF="$T/pamconf"
-# stack <first password> <finger> <second password> <lid dir> — the installed
-# sudo, stanza and common-auth in $CONF, each real module swapped for its
-# stand-in (pam_permit = right, pam_deny = wrong), and the INSTALLED gate.
+# stack <first password> <finger> <second password> <lid dir> [sudo's process] —
+# the installed sudo, stanza and common-auth in $CONF, each real module swapped
+# for its stand-in (pam_permit = right, pam_deny = wrong), and the INSTALLED
+# gate. sudo's process is a sudo in the foreground of /dev/pts/3 unless given.
 stack() {
+  local sudo_process="${5:-$SUDO_PROCESS_FOREGROUND}"
   { rm -rf "$CONF" && mkdir -p "$CONF"; } || fatal "pamconf"
   cp "$P/etc/pam.d/sudo" "$P/etc/pam.d/common-auth" "$P$STANZA_INSTALLED_PATH" "$CONF/" || fatal "pamconf"
   printf 'account required pam_permit.so\n' >"$CONF/common-account"
   printf 'session required pam_permit.so\n' >"$CONF/common-session-noninteractive"
   sed -i -e "s|pam_unix\.so\$|pam_$1.so|" -e "s|pam_fprintd\.so max-tries=2 timeout=10|pam_$2.so|" \
-         -e "s|$GATE_INSTALLED_PATH|$P$GATE_INSTALLED_PATH --lid-dir $4 --passwd-file $PASSWD_FIXTURE --log-file $GATE_LOG|" \
+         -e "s|$GATE_INSTALLED_PATH|$P$GATE_INSTALLED_PATH --lid-dir $4 --passwd-file $PASSWD_FIXTURE --log-file $GATE_LOG --sudo-process-dir $sudo_process|" \
          "$CONF/sudo-fingerprint" || fatal "pamconf"
   sed -i -e "s|pam_unix\.so nullok|pam_$3.so|" -e 's|pam_sss\.so use_first_pass|pam_deny.so|' \
          -e 's|pam_cap\.so|pam_permit.so|' "$CONF/common-auth" || fatal "pamconf"
@@ -1049,6 +1199,12 @@ check "lid closed, and common-auth's own check accepts: authenticated (the skip'
 stack deny permit deny "$LID_OPEN"
 check "no terminal: the finger is never asked, though it would have matched" \
   "$(authenticate ''):$(gate_said 'skip: no terminal')" "$PAM_AUTH_ERR:1"
+stack deny permit deny "$LID_OPEN" "$SUDO_PROCESS_BACKGROUND"
+check "a sudo in a background job: the finger is never asked, though it would have matched" \
+  "$(authenticate /dev/pts/3):$(gate_said "skip: not in the terminal's foreground")" "$PAM_AUTH_ERR:1"
+stack deny permit deny "$LID_OPEN" "$SUDO_PROCESS_PIPED"
+check "sudo -S in the terminal's foreground (the 2026-11-30 probe): the finger is never asked, though it would have matched" \
+  "$(authenticate /dev/pts/3):$(gate_said 'skip: not asked at the terminal (-S, -A or -n)')" "$PAM_AUTH_ERR:1"
 stack deny deny deny "$LID_OPEN"
 check "everything wrong: refused" "$(authenticate /dev/pts/3)" "$PAM_AUTH_ERR"
 stack permit permit permit "$LID_OPEN"; rm -f "$CONF/sudo-fingerprint"
@@ -1147,7 +1303,7 @@ stack unix deny unix "$LID_OPEN"
 check "a second attempt on the same handle (sudo's retry) is what asks again" \
   "$(probe --user fingerprint-test-nobody --tty /dev/pts/3 --attempts 2)" "$PAM_AUTH_ERR 2"
 
-EXPECTED_ROWS=198
+EXPECTED_ROWS=243
 
 # --- the count this suite is documented as running ---------------------------
 docs_claim() {
