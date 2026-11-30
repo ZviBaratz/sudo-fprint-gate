@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - Unreleased
+
+### Fixed
+
+- **Fewer sudos that nobody typed get the reader on Ubuntu 26.04.** Since 2026-09-01,
+  Ubuntu's sudo-rs (`0.2.13-0ubuntu1.2`, LP: #2153817) names the controlling terminal in
+  `PAM_TTY`, and with none, whichever of stdin, stdout or stderr is a terminal. Measured on
+  2026-11-30, `printf '\n' | sudo -S -k true` and a `setsid` sudo with no controlling terminal
+  both passed 0.1.0's terminal check; only a closed lid stopped them. The gate now also reads
+  sudo's own process (pam_exec's parent, `/proc/$PPID`). It offers the reader only when sudo
+  has a controlling terminal, is in its foreground process group, and was not told to take
+  the password from stdin (`-S`) or an askpass program (`-A`), or to ask nobody (`-n`). That
+  also keeps the reader from a job sent to the background, and from an agent whose shell tool
+  keeps your terminal and hands sudo a password with `-S` or `-A`. A process that sets out to
+  reach the reader still can (README, "Threat model").
+
+### Changed
+
+- **The gate takes a fourth test seam, `--sudo-process-dir`**, the directory it reads sudo's
+  `stat` and `cmdline` from, an argument like the others.
+- **Some sudos you type now take the password only:** `sudo -S`, `-A` or `-n`; a sudo with no
+  controlling terminal, such as `setsid sudo` or `su -c 'sudo …'`; and a sudo sent to the
+  background. Each logs why.
+
+### Documentation
+
+- The README's threat model and the guide now say what `PAM_TTY` is on Ubuntu 26.04, that a
+  sudo with no terminal does reach PAM and the gate, and that the gate runs as the user who ran
+  sudo, not as root.
+- From GNOME 51 on, GDM offers the fingerprint only for re-authentication, so
+  `--greeter-password-only` matters on GNOME 50 only.
+- Corrected: the released `PAM_TTY` build is `0ubuntu1.2`, not `0ubuntu1.1`; Parallel-fprint,
+  one of the newer parallel modules, is GPL-3.0 and does not use `TIOCSTI`; the gnome-shell
+  line numbers are Ubuntu's `50.1-0ubuntu1.5`; sudo-rs 0.2.15 no longer passes
+  `PAM_DISALLOW_NULL_AUTHTOK`, which matters once the supported platform moves past 0.2.14.
+
 ## [0.1.0] - 2026-11-25
 
 The first release: a fingerprint for `sudo` and `sudo -i` that comes only after the

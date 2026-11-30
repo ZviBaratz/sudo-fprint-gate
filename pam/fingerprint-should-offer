@@ -18,7 +18,7 @@
 # CLOSED, so no install order and no partial state can put the reader in front
 # of anyone it should not reach. Every path below ends in an explicit exit.
 #
-# Offered only when all four hold. Anything it cannot determine is a skip: the
+# Offered only when all six hold. Anything it cannot determine is a skip: the
 # password always works, so a skip can never lock anyone out.
 #   - PAM_SERVICE is sudo or sudo-i. The stanza belongs nowhere else, and if it
 #     is ever included elsewhere it must not put a fingerprint wait there.
@@ -26,11 +26,29 @@
 #     check is pam_unix, which knows only local accounts: for a domain (SSSD)
 #     account a CORRECT password fails it, and only common-auth's pam_sss would
 #     accept it, after the reader. Skipping keeps the reader out of its way.
-#   - PAM_TTY is a terminal (/dev/pts/N or /dev/ttyN). A tty-less sudo is an
-#     agent or a background job, and a fingerprint offered there collects a touch
-#     the user meant for something else (CVE-2024-37408). A papercut guard, NOT a
-#     boundary: a process that opens a pty itself (script, expect, tmux) has one.
+#   - PAM_TTY is a terminal (/dev/pts/N or /dev/ttyN). A tty-less sudo is cron,
+#     or an agent's shell tool that starts each command in a session of its own,
+#     and a fingerprint offered there collects a touch the user meant for
+#     something else (CVE-2024-37408). A papercut guard, NOT a boundary: a
+#     process that opens a pty itself (script, expect, tmux) has one.
 #     docs/guide.md, "Why sudo is gated", says what bounds that instead.
+#   - sudo has a controlling terminal and is in its foreground process group,
+#     read from /proc/$PPID/stat (pam_exec forks this gate from sudo itself).
+#     PAM_TTY alone no longer says so: Ubuntu's sudo-rs 0.2.13-0ubuntu1.2
+#     (LP: #2153817) names the controlling terminal, and with none, whichever
+#     of stdin, stdout or stderr is a terminal. Measured 2026-11-30: a setsid
+#     sudo, with no controlling terminal, came with PAM_TTY=/dev/pts/N. A job
+#     sent to the background keeps the terminal, and could fail a password
+#     through an askpass program (sudo -A). stat is readable to anyone, which
+#     matters: this gate runs as the user, not root, since pam_exec keeps sudo's
+#     real uid and dash drops the effective one to match. So it cannot read
+#     sudo's fd/0, and learns where the password comes from as below.
+#   - sudo was not told to take the password from anywhere but the terminal: no
+#     -S (stdin), -A (an askpass program) or -n (nobody to ask) in its command
+#     line, /proc/$PPID/cmdline, which anyone may read. That stops a password
+#     a program hands to sudo, which is how a program fails one by accident. A
+#     program in your foreground that sets out to can still make the terminal
+#     answer sudo's prompt: docs/guide.md, "Why sudo is gated".
 #   - every lid reads "open". Closed means docked: the reader cannot be touched,
 #     and pam_fprintd would only wait out its timeout.
 #
@@ -41,10 +59,12 @@
 # Each decision is one line in the journal: journalctl -t sudo-fprint-gate
 #
 # Usage: fingerprint-should-offer [--lid-dir DIR] [--passwd-file FILE] [--log-file FILE]
-#   --lid-dir DIR       read DIR/*/state instead of /proc/acpi/button/lid/*/state
-#   --passwd-file FILE  read local accounts from FILE instead of /etc/passwd
-#   --log-file FILE     append the verdict to FILE instead of the journal
-# All three are TEST SEAMS, and deliberately arguments, never environment
+#                                 [--sudo-process-dir DIR]
+#   --lid-dir DIR           read DIR/*/state instead of /proc/acpi/button/lid/*/state
+#   --passwd-file FILE      read local accounts from FILE instead of /etc/passwd
+#   --log-file FILE         append the verdict to FILE instead of the journal
+#   --sudo-process-dir DIR  read sudo's stat and cmdline from DIR, not /proc/$PPID
+# All four are TEST SEAMS, and deliberately arguments, never environment
 # variables: in PAM the arguments are fixed by a root-owned file.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -57,14 +77,18 @@ PASSWD_FILE_DEFAULT=/etc/passwd
 EXIT_OFFER=0
 EXIT_SKIP=1
 JOURNAL_TAG=sudo-fprint-gate
+# The byte a newline inside one of sudo's words becomes; read_password_source's
+# tr writes it as \001.
+WORD_NEWLINE_MARK=$(printf '\001')
 
 lid_dir=$LID_DIR_DEFAULT
 passwd_file=$PASSWD_FILE_DEFAULT
 log_file=
+sudo_process_dir=/proc/$PPID
 bad_argument=
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --lid-dir | --passwd-file | --log-file)
+    --lid-dir | --passwd-file | --log-file | --sudo-process-dir)
       if [ "$#" -lt 2 ]; then
         bad_argument=$1
         break
@@ -73,6 +97,7 @@ while [ "$#" -gt 0 ]; do
         --lid-dir) lid_dir=$2 ;;
         --passwd-file) passwd_file=$2 ;;
         --log-file) log_file=$2 ;;
+        --sudo-process-dir) sudo_process_dir=$2 ;;
       esac
       shift 2 ;;
     *)
@@ -121,6 +146,113 @@ read_lid_state() {
   printf '%s\n' "$lid_state"
 }
 
+# is_decimal <text> — is it a non-empty run of the digits 0 to 9?
+is_decimal() {
+  case $1 in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+# is_in_the_terminal_foreground — has sudo a controlling terminal, and is its
+# process group that terminal's foreground group? stat's fields are
+# pid (comm) state ppid pgrp session tty_nr tpgid …, and with no controlling
+# terminal tty_nr is 0 and tpgid -1.
+is_in_the_terminal_foreground() {
+  stat_text=$(cat -- "$sudo_process_dir/stat" 2>/dev/null) || return 1
+  # comm is the name of whatever path ran the process, a symlink of the
+  # caller's choosing included, so it may hold spaces, ") " and newlines. The
+  # whole file is read, and the kernel's fields are what follows the LAST ") ":
+  # no field after comm holds a ")". (A shell pattern's * matches newlines.)
+  case $stat_text in
+    *') '*) ;;
+    *) return 1 ;;
+  esac
+  set -f
+  # Split on purpose, into: state ppid pgrp session tty_nr tpgid …
+  # shellcheck disable=SC2086
+  set -- ${stat_text##*') '}
+  set +f
+  [ "$#" -ge 6 ] || return 1
+  process_group=$3
+  terminal_device_number=$5
+  terminal_foreground_group=$6
+  is_decimal "$process_group" || return 1
+  is_decimal "$terminal_device_number" || return 1
+  is_decimal "$terminal_foreground_group" || return 1
+  [ "$terminal_device_number" != 0 ] && [ "$process_group" = "$terminal_foreground_group" ]
+}
+
+# read_password_source — prints terminal, elsewhere or unknown: where sudo's own
+# command line tells it to take the password from. sudo-rs 0.2.13 takes it from
+# stdin only for -S (--stdin), from an askpass program only for -A (--askpass),
+# and asks nobody for -n (--non-interactive); otherwise it opens the terminal.
+# The words are walked as sudo-rs's parser walks them (src/sudo/cli/mod.rs,
+# normalize_arguments):
+#   - options run up to "--", or to the first word that is neither an option
+#     nor NAME=value, which is the command;
+#   - short options combine (-kS);
+#   - -D -g -h -p -R -U -u, and their long forms, take a value: the rest of the
+#     word, or else the next word. So -p -S is a prompt that reads "-S".
+# Where it could misread sudo, it errs towards a skip. It reads on past every
+# NAME=value, even one sudo-rs takes for the command, and a word holding a
+# newline, which would split in two here, makes the whole line unknown.
+read_password_source() {
+  # Each word ends in a NUL. A newline inside a word becomes WORD_NEWLINE_MARK
+  # first, so that every NUL can become the newline `read` splits on.
+  command_line_text=$(tr '\n\000' '\001\n' 2>/dev/null <"$sudo_process_dir/cmdline") || {
+    printf 'unknown\n'
+    return
+  }
+  case $command_line_text in
+    '' | *"$WORD_NEWLINE_MARK"*)
+      printf 'unknown\n'
+      return ;;
+  esac
+  is_program_name=1
+  is_value_expected=0
+  while IFS= read -r command_line_word; do
+    if [ "$is_program_name" -eq 1 ]; then
+      is_program_name=0
+    elif [ "$is_value_expected" -eq 1 ]; then
+      is_value_expected=0
+    else
+      case $command_line_word in
+        --)
+          break ;;
+        --stdin | --askpass | --non-interactive)
+          printf 'elsewhere\n'
+          return ;;
+        --chdir | --group | --host | --chroot | --other-user | --user | --prompt)
+          is_value_expected=1 ;;
+        --*) ;;   # another long option, or one written --name=value
+        -*)
+          option_letters=${command_line_word#-}
+          while [ -n "$option_letters" ]; do
+            letters_after=${option_letters#?}
+            option_letter=${option_letters%"$letters_after"}
+            case $option_letter in
+              S | A | n)
+                printf 'elsewhere\n'
+                return ;;
+              D | g | h | p | R | U | u)
+                # Its value is the rest of the word, or else the next word.
+                [ -n "$letters_after" ] || is_value_expected=1
+                break ;;
+            esac
+            option_letters=$letters_after
+          done ;;
+        *=*) ;;   # NAME=value; sudo-rs reads options on after it
+        *)
+          break ;;   # the command
+      esac
+    fi
+  done <<EOF
+$command_line_text
+EOF
+  printf 'terminal\n'
+}
+
 # report <verdict> <reason> — one line per decision, to the journal (or the
 # test's log file), so `journalctl -t sudo-fprint-gate` says why.
 report() {
@@ -154,6 +286,20 @@ case $tty in
   /dev/pts/[0-9]* | /dev/tty[0-9]*) ;;
   *)
     report skip "no terminal"
+    exit "$EXIT_SKIP" ;;
+esac
+if ! is_in_the_terminal_foreground; then
+  report skip "not in the terminal's foreground"
+  exit "$EXIT_SKIP"
+fi
+password_source=$(read_password_source)
+case $password_source in
+  terminal) ;;
+  elsewhere)
+    report skip "not asked at the terminal (-S, -A or -n)"
+    exit "$EXIT_SKIP" ;;
+  *)
+    report skip "command line not understood"
     exit "$EXIT_SKIP" ;;
 esac
 case $lid in
